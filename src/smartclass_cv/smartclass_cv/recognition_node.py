@@ -1,7 +1,12 @@
 import os
+import base64
+import requests
 import pickle
 import sqlite3
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore, Lock
+from time import monotonic
 
 import cv2
 import rclpy
@@ -37,11 +42,11 @@ class FaceRecognition(Node):
         self.declare_parameter('work_dir', '')
 
         self.mode = self.get_parameter('mode').value
-        if self.mode not in ('local', 'remote', 'server_match'):
+        if self.mode not in ('local', 'remote', 'server_match', 'fikri_api'):
             raise ValueError("mode harus local, remote, atau server_match")
         self.tolerance = float(self.get_parameter('tolerance').value)
 
-        if self.mode != 'server_match':
+        if self.mode not in ('server_match', 'fikri_api'):
             # --- KONFIGURASI PATH ---
             work_dir = self.get_parameter('work_dir').value or os.path.expanduser(
                 "~/smartclass_ws/src/smartclass_cv/face_registered")
@@ -60,6 +65,12 @@ class FaceRecognition(Node):
         if self.mode == 'local':
             import face_recognition  # hanya dibutuhkan di mode local (butuh dlib)
             self.fr = face_recognition
+        elif self.mode == 'fikri_api':
+            self.fikri_url = (
+                self.get_parameter('server_url').value.rstrip('/')
+                + '/api/expression-test/'
+            )
+            self.get_logger().info(f"Fikri API: {self.fikri_url}")
         else:
             endpoint = '/face_analysis' if self.mode == 'server_match' else '/face_encoding'
             url = self.get_parameter('server_url').value.rstrip('/') + endpoint
@@ -75,11 +86,19 @@ class FaceRecognition(Node):
         # ROS Communications
         self.sub = self.create_subscription(BondingBoxCv, '/cv/bondingbox/face', self.listener_callback, 10)
         topic = (
-            '/cv/bondingbox/face_analysis' if self.mode == 'server_match'
+            '/cv/bondingbox/face_analysis' if self.mode in ('server_match', 'fikri_api')
             else '/cv/bondingbox/face_identity'
         )
         self.pub = self.create_publisher(BondingBoxCv, topic, 10)
         self.br = CvBridge()
+        # Fikri API: 2 HTTP workers; at most 6 crops outstanding (running + queued).
+        # ROS callback never waits for the network.
+        if self.mode == 'fikri_api':
+            self._fikri_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='fikri')
+            self._fikri_slots = BoundedSemaphore(6)
+            self._fikri_lock = Lock()
+            self._fikri_latest_seq = -1
+            self._fikri_dropped = 0
         self.get_logger().info(
             f"SERVER READY (mode={self.mode}): Menunggu gambar dari face detection...")
 
@@ -126,10 +145,104 @@ class FaceRecognition(Node):
         msg.timestamp = datetime.now().strftime("%H:%M:%S")
         self.pub.publish(msg)
 
+
+    def _submit_fikri(self, msg, frame):
+        """Bounded async HTTP: never stall the ROS subscription callback."""
+        seq = int(msg.frame_sequence.data)
+        with self._fikri_lock:
+            self._fikri_latest_seq = max(self._fikri_latest_seq, seq)
+        if not self._fikri_slots.acquire(blocking=False):
+            self._fikri_dropped += 1
+            if self._fikri_dropped % 50 == 1:
+                self.get_logger().warning(
+                    f'Fikri overload: {self._fikri_dropped} crops skipped (bounded queue)')
+            return
+        try:
+            self._fikri_pool.submit(self._fikri_worker, msg, frame, seq)
+        except RuntimeError:
+            self._fikri_slots.release()
+
+    def _fikri_worker(self, msg, frame, seq):
+        try:
+            # Skip queued jobs once newer frames have arrived.
+            # Keep a 12-frame window so multiple faces in a frame can finish.
+            with self._fikri_lock:
+                latest = self._fikri_latest_seq
+            if seq < latest - 12:
+                return
+            self._publish_fikri_analysis(msg, frame)
+        finally:
+            self._fikri_slots.release()
+
+    def _publish_fikri_analysis(self, msg, frame):
+        try:
+            ok, encoded = cv2.imencode(".jpg", frame)
+            if not ok:
+                self.get_logger().error("Gagal encode crop wajah")
+                return
+
+            image_base64 = base64.b64encode(
+                encoded.tobytes()
+            ).decode("utf-8")
+
+            response = requests.post(
+                self.fikri_url,
+                json={"image": image_base64},
+                timeout=float(self.get_parameter('timeout_s').value)
+            )
+            response.raise_for_status()
+            result = response.json()
+
+            name = (
+                result.get("student_name")
+                if result.get("success")
+                else None
+            )
+            msg.label = name or "Unknown"
+
+            expression = result.get("expression_label")
+            confidence = result.get("expression_conf")
+            # Fallback for older API response formats.
+            if expression is None:
+                old_expression = result.get("expression")
+                if isinstance(old_expression, dict):
+                    expression = old_expression.get("label")
+                    if confidence is None:
+                        confidence = old_expression.get("conf")
+                elif isinstance(old_expression, str):
+                    expression = old_expression
+
+            msg.confident_level = 0.0
+            if confidence is not None:
+                try:
+                    msg.confident_level = float(confidence)
+                except (TypeError, ValueError):
+                    pass
+            if expression:
+                if confidence is not None and isinstance(confidence, (int, float)):
+                    msg.label += f" | {expression} ({float(confidence):.2f})"
+                else:
+                    msg.label += f" | {expression}"
+            msg.timestamp = datetime.now().strftime("%H:%M:%S")
+            self.pub.publish(msg)
+            self.get_logger().info(f"Fikri API: {msg.label}")
+
+        except (requests.RequestException, ValueError) as error:
+            self.get_logger().error(f"Fikri API gagal: {error}")
+
+    def destroy_node(self):
+        if self.mode == 'fikri_api':
+            self._fikri_pool.shutdown(wait=True, cancel_futures=True)
+        return super().destroy_node()
+
     def listener_callback(self, msg: BondingBoxCv):
         try:
             # 1. Convert Image
             frame = self.br.imgmsg_to_cv2(msg.cropped_image)
+
+            if self.mode == 'fikri_api':
+                self._submit_fikri(msg, frame)
+                return
 
             if self.mode == 'server_match':
                 self._publish_server_analysis(msg, frame)
