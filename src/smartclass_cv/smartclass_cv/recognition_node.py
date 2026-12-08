@@ -31,6 +31,8 @@ class FaceRecognition(Node):
         #                  Pencocokan dengan encodings.pickle dan penulisan absensi
         #                  (SQLite) tetap dilakukan di node ini.
         # mode 'server_match' -> server mencocokkan wajah dan menilai ekspresi.
+        # mode 'fikri_api' -> server univ mengenali wajah lewat endpoint recognize.
+        #                     Raspi hanya kirim room_code + crop wajah (base64).
         self.declare_parameter('mode', 'local')
         self.declare_parameter('server_url', 'http://127.0.0.1:8000')
         self.declare_parameter('timeout_s', 2.0)
@@ -40,10 +42,15 @@ class FaceRecognition(Node):
         # Kosong -> ~/smartclass_ws/src/smartclass_cv/face_registered
         # (sama dengan path lama untuk user hafidz)
         self.declare_parameter('work_dir', '')
+        # --- Khusus fikri_api ---
+        # device_id: diisi KODE RUANGAN, dikirim sebagai "room_code" (wajib).
+        self.declare_parameter('device_id', 'AE602')
+        # api_key: dikirim di header X-API-Key. Kosong -> tanpa header.
+        self.declare_parameter('api_key', '')
 
         self.mode = self.get_parameter('mode').value
         if self.mode not in ('local', 'remote', 'server_match', 'fikri_api'):
-            raise ValueError("mode harus local, remote, atau server_match")
+            raise ValueError("mode harus local, remote, server_match, atau fikri_api")
         self.tolerance = float(self.get_parameter('tolerance').value)
 
         if self.mode not in ('server_match', 'fikri_api'):
@@ -68,9 +75,16 @@ class FaceRecognition(Node):
         elif self.mode == 'fikri_api':
             self.fikri_url = (
                 self.get_parameter('server_url').value.rstrip('/')
-                + '/api/expression-test/'
+                + '/api/recognize/'
             )
-            self.get_logger().info(f"Fikri API: {self.fikri_url}")
+            self.fikri_room_code = str(self.get_parameter('device_id').value).strip()
+            if not self.fikri_room_code:
+                raise ValueError("device_id (kode ruangan) wajib diisi untuk mode fikri_api")
+            api_key = str(self.get_parameter('api_key').value).strip()
+            self.fikri_headers = {'X-API-Key': api_key} if api_key else {}
+            self.get_logger().info(
+                f"Fikri API: {self.fikri_url} | room_code={self.fikri_room_code} | "
+                f"api_key={'ada' if api_key else 'tidak ada'}")
         else:
             endpoint = '/face_analysis' if self.mode == 'server_match' else '/face_encoding'
             url = self.get_parameter('server_url').value.rstrip('/') + endpoint
@@ -145,7 +159,6 @@ class FaceRecognition(Node):
         msg.timestamp = datetime.now().strftime("%H:%M:%S")
         self.pub.publish(msg)
 
-
     def _submit_fikri(self, msg, frame):
         """Bounded async HTTP: never stall the ROS subscription callback."""
         seq = int(msg.frame_sequence.data)
@@ -174,6 +187,37 @@ class FaceRecognition(Node):
         finally:
             self._fikri_slots.release()
 
+    def _log_fikri_attendance(self, name, result):
+        """Tampilkan status absensi SIS dari respons server.
+
+        Diterima: "attendance": "recorded"  atau
+                  "attendance": {"status": "recorded", "message": "..."}
+        Kalau server belum mengirim field ini, tidak ada log absensi.
+        """
+        attendance = result.get("attendance")
+        if attendance is None:
+            return
+        detail = None
+        if isinstance(attendance, dict):
+            status = attendance.get("status")
+            detail = attendance.get("message")
+        else:
+            status = attendance
+        status = str(status or "").lower()
+        who = name or "?"
+
+        if status == "recorded":
+            self.get_logger().info(f"✅ ABSEN (SIS): {who}")
+        elif status == "already":
+            self.get_logger().info(f"👌 SUDAH ABSEN: {who}")
+        elif status in ("queued", "pending"):
+            self.get_logger().info(f"⏳ ABSEN DIANTREKAN (SIS belum terkirim): {who}")
+        elif status in ("skipped", "disabled", "unknown_face", ""):
+            pass  # tidak perlu dicatat: mode uji / wajah tak dikenal
+        else:
+            self.get_logger().warning(
+                f"⚠️ ABSEN GAGAL: {who} ({detail or status})")
+
     def _publish_fikri_analysis(self, msg, frame):
         try:
             ok, encoded = cv2.imencode(".jpg", frame)
@@ -185,13 +229,24 @@ class FaceRecognition(Node):
                 encoded.tobytes()
             ).decode("utf-8")
 
+            payload = {
+                "room_code": self.fikri_room_code,
+                "image": image_base64,
+                "test_class_id": "421896",
+            }
+
             response = requests.post(
                 self.fikri_url,
-                json={"image": image_base64},
+                json=payload,
+                headers=self.fikri_headers,
                 timeout=float(self.get_parameter('timeout_s').value)
             )
-            response.raise_for_status()
+            if response.status_code in (401, 403):
+                self.get_logger().error(
+                    f"Fikri API menolak akses (HTTP {response.status_code}): cek api_key")
+                return
             result = response.json()
+            self.get_logger().info(f"RAW: {result}")  # hapus kalau sudah selesai uji
 
             name = (
                 result.get("student_name")
@@ -226,6 +281,7 @@ class FaceRecognition(Node):
             msg.timestamp = datetime.now().strftime("%H:%M:%S")
             self.pub.publish(msg)
             self.get_logger().info(f"Fikri API: {msg.label}")
+            self._log_fikri_attendance(name, result)
 
         except (requests.RequestException, ValueError) as error:
             self.get_logger().error(f"Fikri API gagal: {error}")
