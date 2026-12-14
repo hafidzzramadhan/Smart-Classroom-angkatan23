@@ -37,7 +37,11 @@ def run(args, workspace, logs):
         for name in ("frame", "detection", "face", "expression", "recognition", "activity", "gesture")
     }
     commands["merge"] = [str(executables / "merge_test")]
+    ta_src = workspace / "ta_research/src"
+    commands["buffer"] = [str(ta_src / "dynamic_buffer_node_v04.py")]
+    commands["bridge"] = [str(ta_src / "buffered_image_bridge.py")]
     commands["viewer"] = [str(workspace / "merge_viewer.py")]
+    buffer_nodes = ("buffer", "bridge")
 
     def set_params(name, params):
         if params:
@@ -55,11 +59,19 @@ def run(args, workspace, logs):
         set_params("recognition", {"work_dir": args.work_dir.expanduser().resolve()})
 
     optional = {"detection", "activity", "gesture"}
+    if not args.dynamic_buffer:
+        optional.update(buffer_nodes)
     selected = [name for name in commands if args.full or name not in optional]
     processes = {}
     modes = {}
+    viewer_buffered = False
+
+    def alive(name):
+        process = processes.get(name)
+        return process is not None and process.poll() is None
 
     def start(name, mode):
+        nonlocal viewer_buffered
         process = processes.get(name)
         if process is not None and process.poll() is None:
             return None
@@ -78,6 +90,12 @@ def run(args, workspace, logs):
             return "Stop Expression sebelum menyalakan Recognition dalam mode Server match."
 
         command = commands[name].copy()
+        if name == "viewer":
+            # Sumber gambar Viewer mengikuti node Bridge: aktif atau tidak.
+            viewer_buffered = alive("bridge")
+            if viewer_buffered:
+                command += ["--ros-args", "-r",
+                            "/cv/frame/image:=/cv/frame/buffered_image"]
         if name in offload_nodes and mode in {"remote", "server_match", "fikri_api"}:
             if "--ros-args" not in command:
                 command.append("--ros-args")
@@ -162,6 +180,8 @@ def run(args, workspace, logs):
                 targets = selected if action == "start" else reversed(commands)
                 if action == "start" and mode in {"server_match", "fikri_api"}:
                     targets = [target for target in targets if target != "expression"]
+            elif name in buffer_nodes:
+                targets = buffer_nodes
             elif name in commands:
                 targets = [name]
             else:
@@ -178,6 +198,11 @@ def run(args, workspace, logs):
                     process = processes.get(target)
                     if process is not None and process.poll() is None:
                         errors.append(f"{target}: proses masih aktif")
+            if alive("viewer") and viewer_buffered != alive("bridge"):
+                stop(processes.get("viewer"))
+                error = start("viewer", mode)
+                if error:
+                    errors.append(error)
             self.send_json({"errors": errors})
 
     try:
@@ -305,6 +330,7 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--full", action="store_true")
+    parser.add_argument("--dynamic-buffer", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")

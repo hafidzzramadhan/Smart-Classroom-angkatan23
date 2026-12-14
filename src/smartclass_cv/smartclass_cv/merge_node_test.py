@@ -215,7 +215,7 @@ class BondingBoxMerger(Node):
         annotations = self.QBox.get(str(seq))
         if cached is None or not annotations:
             return False
-        bondings = list(annotations.values())
+        bondings = self._drop_double_faces(list(annotations.values()))
 
         arr = np.frombuffer(cached["jpeg"], dtype=np.uint8)
         cv_image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -418,7 +418,34 @@ class BondingBoxMerger(Node):
             box.bondingbox = copy.deepcopy(bbox)
             overlays.append(box)
 
-        return overlays
+        return self._drop_double_faces(overlays)
+
+    def _drop_double_faces(self, boxes):
+        """Buang kotak wajah dobel: utamakan yang dikenali, lalu yang lebih kecil.
+
+        Dua kotak bertumpuk dengan nama orang berbeda tetap digambar.
+        """
+        def who(box):
+            return (box.label or "").split("|")[0].strip().lower()
+
+        def unknown(box):
+            return who(box).startswith(("unknown", "tracking id")) or not who(box)
+
+        def rank(box):
+            return (unknown(box), box.bondingbox.size_x * box.bondingbox.size_y)
+
+        faces = sorted((b for b in boxes if b.name == "recognition"), key=rank)
+        kept = []
+        for box in faces:
+            if not any(
+                (unknown(box) or who(box) == who(other))
+                and self._is_duplicate(box, other)
+                for other in kept
+            ):
+                kept.append(box)
+
+        return [b for b in boxes
+                if b.name != "recognition" or any(b is k for k in kept)]
 
     # [PERSON PATCH] callback + overlay untuk kotak person
     def person_callback(self, msg: BondingBoxCv):
